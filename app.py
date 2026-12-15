@@ -412,6 +412,58 @@ def validated_settings(edited):
     return settings
 
 
+# Unified editor; retain normalized storage for existing modules.
+CT_COLUMNS = SETTINGS_FIELDS["Contact types"][:3] + ["Queue / skill", "Weekday", "Opens", "Closes"] + SETTINGS_FIELDS["Contact types"][3:]
+
+
+def combined_ct_rows(settings):
+    result = []
+    for ct in settings["Contact types"]:
+        queues = [q for q in settings["Queue skills"] if (q["Account"], q["CT ID"]) == (ct["Account"], ct["CT ID"])]
+        for q in queues or [{"Queue / skill": ""}]:
+            queue = q["Queue / skill"]
+            windows = [w for w in settings["Opening times"] if queue and (w["Account"], w["Queue / skill"]) == (ct["Account"], queue)]
+            for w in windows or [{}]:
+                result.append({**ct, "Queue / skill": queue, **{k: w.get(k, "") for k in ("Weekday", "Opens", "Closes")}})
+    return result
+
+
+def expand_ct_editor(edited):
+    frame = edited.pop("Combined CT")
+    records = {name: [] for name in ("Contact types", "Queue skills", "Opening times")}
+    accounts = {str(v).strip().casefold(): str(v).strip() for v in edited["Accounts"]["Account"].dropna() if str(v).strip()}
+    seen = {}
+    for i, raw in enumerate(frame.fillna("").to_dict("records"), 1):
+        row = {k: str(v).strip() for k, v in raw.items()}
+        if not any(row.values()):
+            continue
+        row["Account"] = accounts.get(row["Account"].casefold(), row["Account"])
+        if row["Account"] not in accounts.values():
+            raise ValueError(f"CT row {i}: account '{row['Account']}' is not in Accounts.")
+        if not re.fullmatch(r"[0-9]+", row["CT ID"]) or int(row["CT ID"]) == 0 or not row["CT name"]:
+            raise ValueError(f"CT row {i}: enter a positive numeric CT ID and CT name.")
+        row["CT ID"] = str(int(row["CT ID"]))
+        ct = {k: row[k] for k in SETTINGS_FIELDS["Contact types"]}
+        key = (ct["Account"], ct["CT ID"])
+        if key in seen and seen[key] != ct:
+            raise ValueError(f"CT row {i}: CT name, country and holiday policy must match other rows for this CT.")
+        seen[key] = ct
+        if ct not in records["Contact types"]:
+            records["Contact types"].append(ct)
+        queue = {k: row[k] for k in SETTINGS_FIELDS["Queue skills"]}
+        if row["Queue / skill"] and queue not in records["Queue skills"]:
+            records["Queue skills"].append(queue)
+        if any(row[k] for k in ("Weekday", "Opens", "Closes")):
+            if not all(row[k] for k in ("Queue / skill", "Weekday", "Opens", "Closes")):
+                raise ValueError(f"CT row {i}: select queue, weekday, opening and closing time together.")
+            window = {k: row[k] for k in SETTINGS_FIELDS["Opening times"]}
+            if window not in records["Opening times"]:
+                records["Opening times"].append(window)
+    for name, rows in records.items():
+        edited[name] = pd.DataFrame(rows, columns=SETTINGS_FIELDS[name], dtype="string")
+    return edited
+
+
 def render_settings(settings):
     st.title("Settings")
     baseline = st.session_state.setdefault("settings_baseline", settings)
@@ -428,21 +480,26 @@ def render_settings(settings):
     with settings_tab, st.form(f"settings_{revision}"):
         sections = st.tabs(["Database", "Management"])
         edited = {}
-        for table, columns in SETTINGS_FIELDS.items():
+        for table, columns in (("Accounts", SETTINGS_FIELDS["Accounts"]), ("Combined CT", CT_COLUMNS), ("Management", SETTINGS_FIELDS["Management"])):
             with sections[1 if table == "Management" else 0]:
-                st.subheader(table)
-                if table == "Opening times":
-                    st.caption("Enter one row per window. Omit closed days. Use HH:MM in half-hour increments and 24:00 for midnight closing.")
-                frame = pd.DataFrame(baseline[table], columns=columns, dtype="string")
-                column_config = {"Weekday": st.column_config.SelectboxColumn(options=DAYS)} if table == "Opening times" else {}
-                if table == "Contact types":
-                    column_config["Works on public holidays"] = st.column_config.SelectboxColumn(options=["Yes", "No", "Unspecified"])
+                st.subheader("Contact types, queues / skills and opening times" if table == "Combined CT" else table)
+                config = {}
+                rows = baseline.get(table, [])
+                if table == "Combined CT":
+                    rows = combined_ct_rows(baseline)
+                    st.caption("Enter the account and CT, then queue / skill and operating hours. Add one row per weekday or opening window; repeat CT details consistently. Omit closed days. Accounts can be added above and saved together.")
+                    config = {
+                        "Weekday": st.column_config.SelectboxColumn(options=DAYS),
+                        "Opens": st.column_config.SelectboxColumn(options=list(INTERVALS)),
+                        "Closes": st.column_config.SelectboxColumn(options=list(INTERVALS)[1:] + ["24:00"]),
+                        "Works on public holidays": st.column_config.SelectboxColumn(options=["Yes", "No", "Unspecified"]),
+                    }
+                frame = pd.DataFrame(rows, columns=columns, dtype="string")
                 edited[table] = st.data_editor(frame, num_rows="dynamic", key=f"{table}_{revision}",
-                                               hide_index=True, use_container_width=True,
-                                               column_config=column_config)
+                                               hide_index=True, use_container_width=True, column_config=config)
         if st.form_submit_button("Save settings", type="primary", disabled=baseline != settings):
             try:
-                updated = {**baseline, **validated_settings(edited)}
+                updated = {**baseline, **validated_settings(expand_ct_editor(edited))}
                 save_settings(updated, baseline)
                 st.session_state["settings_baseline"] = updated
                 st.session_state["settings_editor"] = revision + 1
