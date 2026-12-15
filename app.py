@@ -413,55 +413,92 @@ def validated_settings(edited):
 
 
 # Unified editor; retain normalized storage for existing modules.
-CT_COLUMNS = SETTINGS_FIELDS["Contact types"][:3] + ["Queue / skill", "Weekday", "Opens", "Closes"] + SETTINGS_FIELDS["Contact types"][3:]
+CT_COLUMNS = SETTINGS_FIELDS["Contact types"][:3] + ["Queue / skill", "Operating days & hours"] + SETTINGS_FIELDS["Contact types"][3:]
 
 
 def combined_ct_rows(settings):
     result = []
     for ct in settings["Contact types"]:
-        queues = [q for q in settings["Queue skills"] if (q["Account"], q["CT ID"]) == (ct["Account"], ct["CT ID"])]
-        for q in queues or [{"Queue / skill": ""}]:
-            queue = q["Queue / skill"]
-            windows = [w for w in settings["Opening times"] if queue and (w["Account"], w["Queue / skill"]) == (ct["Account"], queue)]
-            for w in windows or [{}]:
-                result.append({**ct, "Queue / skill": queue, **{k: w.get(k, "") for k in ("Weekday", "Opens", "Closes")}})
+        queues = [q["Queue / skill"] for q in settings["Queue skills"] if (q["Account"], q["CT ID"]) == (ct["Account"], ct["CT ID"])]
+        windows = [w for w in settings["Opening times"] if w["Account"] == ct["Account"] and w["Queue / skill"] in queues]
+        summary = "; ".join(dict.fromkeys(f"{w['Weekday'][:3]} {w['Opens']}–{w['Closes']}" for w in windows))
+        result.append({**ct, "Queue / skill": " | ".join(queues), "Operating days & hours": summary or "Not configured"})
     return result
 
 
-def expand_ct_editor(edited):
+def expand_ct_editor(edited, baseline):
     frame = edited.pop("Combined CT")
     records = {name: [] for name in ("Contact types", "Queue skills", "Opening times")}
     accounts = {str(v).strip().casefold(): str(v).strip() for v in edited["Accounts"]["Account"].dropna() if str(v).strip()}
-    seen = {}
+    seen = set()
     for i, raw in enumerate(frame.fillna("").to_dict("records"), 1):
-        row = {k: str(v).strip() for k, v in raw.items()}
+        row = {k: str(v).strip() for k, v in raw.items() if k != "Operating days & hours"}
         if not any(row.values()):
             continue
         row["Account"] = accounts.get(row["Account"].casefold(), row["Account"])
         if row["Account"] not in accounts.values():
-            raise ValueError(f"CT row {i}: account '{row['Account']}' is not in Accounts.")
+            raise ValueError(f"CT row {i}: account is not in Accounts.")
         if not re.fullmatch(r"[0-9]+", row["CT ID"]) or int(row["CT ID"]) == 0 or not row["CT name"]:
             raise ValueError(f"CT row {i}: enter a positive numeric CT ID and CT name.")
         row["CT ID"] = str(int(row["CT ID"]))
-        ct = {k: row[k] for k in SETTINGS_FIELDS["Contact types"]}
-        key = (ct["Account"], ct["CT ID"])
-        if key in seen and seen[key] != ct:
-            raise ValueError(f"CT row {i}: CT name, country and holiday policy must match other rows for this CT.")
-        seen[key] = ct
-        if ct not in records["Contact types"]:
-            records["Contact types"].append(ct)
-        queue = {k: row[k] for k in SETTINGS_FIELDS["Queue skills"]}
-        if row["Queue / skill"] and queue not in records["Queue skills"]:
-            records["Queue skills"].append(queue)
-        if any(row[k] for k in ("Weekday", "Opens", "Closes")):
-            if not all(row[k] for k in ("Queue / skill", "Weekday", "Opens", "Closes")):
-                raise ValueError(f"CT row {i}: select queue, weekday, opening and closing time together.")
-            window = {k: row[k] for k in SETTINGS_FIELDS["Opening times"]}
-            if window not in records["Opening times"]:
-                records["Opening times"].append(window)
+        key = (row["Account"], row["CT ID"])
+        if key in seen:
+            raise ValueError(f"CT row {i}: duplicate CT. Use one row per CT.")
+        seen.add(key)
+        records["Contact types"].append({k: row[k] for k in SETTINGS_FIELDS["Contact types"]})
+        for queue in dict.fromkeys(q.strip() for q in row["Queue / skill"].split("|") if q.strip()):
+            records["Queue skills"].append({"Account": key[0], "CT ID": key[1], "Queue / skill": queue})
+    queues = {(q["Account"], q["Queue / skill"]) for q in records["Queue skills"]}
+    records["Opening times"] = [w for w in baseline["Opening times"] if (w["Account"], w["Queue / skill"]) in queues]
     for name, rows in records.items():
         edited[name] = pd.DataFrame(rows, columns=SETTINGS_FIELDS[name], dtype="string")
     return edited
+
+
+def render_hours(settings, revision):
+    st.subheader("Configure operating days & hours")
+    cts = [ct for ct in settings["Contact types"] if any(q["Account"] == ct["Account"] and q["CT ID"] == ct["CT ID"] for q in settings["Queue skills"])]
+    if not cts:
+        st.info("Save a CT with a queue / skill first.")
+        return
+    ct = st.selectbox("Contact type to configure", cts, format_func=lambda c: f"{c['Account']} — {c['CT name']} ({c['CT ID']})", key=f"hours_ct_{revision}")
+    account = ct["Account"]
+    queues = {q["Queue / skill"] for q in settings["Queue skills"] if q["Account"] == account and q["CT ID"] == ct["CT ID"]}
+    shared = [q for q in settings["Queue skills"] if q["Account"] == account and q["Queue / skill"] in queues and q["CT ID"] != ct["CT ID"]]
+    if shared:
+        st.warning("These queues are shared with other CTs. Saving hours also changes their queue hours.")
+    old = [w for w in settings["Opening times"] if w["Account"] == account and w["Queue / skill"] in queues]
+    key = f"hours_{revision}_{account}_{ct['CT ID']}"
+    preset = st.selectbox("Operating days preset", ["Custom / saved", "Monday–Friday", "Saturday–Sunday", "All week", "24/7"], key=key+"preset")
+    active = {"Monday–Friday": DAYS[:5], "Saturday–Sunday": DAYS[5:], "All week": DAYS, "24/7": DAYS}.get(preset, [w["Weekday"] for w in old])
+    days = st.multiselect("Operating days", DAYS, default=list(dict.fromkeys(active)), key=key+preset+"days")
+    rows = []
+    for day in days:
+        windows = [w for w in old if w["Weekday"] == day]
+        pairs = list(dict.fromkeys((w["Opens"], w["Closes"]) for w in windows))
+        if len(pairs) > 1:
+            st.warning(f"{day}: existing multiple windows will be replaced by one window when saved.")
+        start, end = ("00:00", "24:00") if preset == "24/7" else (pairs[0] if pairs else ("08:00", "18:00"))
+        rows.append({"Day": day, "Opens": start, "Closes": end})
+    with st.form(key+preset+str(days)):
+        copy = st.checkbox("Copy first selected day's hours to all selected days")
+        hours = st.data_editor(pd.DataFrame(rows, columns=["Day", "Opens", "Closes"]), disabled=["Day"], hide_index=True, column_config={"Opens": st.column_config.SelectboxColumn(options=list(INTERVALS)), "Closes": st.column_config.SelectboxColumn(options=list(INTERVALS)[1:]+["24:00"])})
+        if st.form_submit_button("Save operating hours"):
+            try:
+                new = hours.to_dict("records")
+                if copy and new:
+                    for row in new:
+                        row.update(Opens=new[0]["Opens"], Closes=new[0]["Closes"])
+                if any(not r["Opens"] or not r["Closes"] or r["Opens"] >= r["Closes"] for r in new):
+                    raise ValueError("Closing time must be after opening time.")
+                updated = {**settings, "Opening times": [w for w in settings["Opening times"] if w not in old] + [{"Account": account, "Queue / skill": q, "Weekday": r["Day"], "Opens": r["Opens"], "Closes": r["Closes"]} for q in sorted(queues) for r in new]}
+                save_settings(updated, settings)
+                st.session_state["settings_baseline"] = updated
+                st.session_state["settings_editor"] = revision + 1
+                st.session_state["settings_saved"] = True
+                st.rerun()
+            except (ValueError, sqlite3.Error) as error:
+                st.error(str(error))
 
 
 def render_settings(settings):
@@ -487,7 +524,7 @@ def render_settings(settings):
                 rows = baseline.get(table, [])
                 if table == "Combined CT":
                     rows = combined_ct_rows(baseline)
-                    st.caption("Enter the account and CT, then queue / skill and operating hours. Add one row per weekday or opening window; repeat CT details consistently. Omit closed days. Accounts can be added above and saved together.")
+                    st.caption("Enter the account and CT, then queue / skill and operating hours. Use one row per CT. Save settings, then configure operating days and hours below. Separate multiple queues with |. Accounts can be added above and saved together.")
                     config = {
                         "Weekday": st.column_config.SelectboxColumn(options=DAYS),
                         "Opens": st.column_config.SelectboxColumn(options=list(INTERVALS)),
@@ -496,10 +533,10 @@ def render_settings(settings):
                     }
                 frame = pd.DataFrame(rows, columns=columns, dtype="string")
                 edited[table] = st.data_editor(frame, num_rows="dynamic", key=f"{table}_{revision}",
-                                               hide_index=True, use_container_width=True, column_config=config)
+                                               hide_index=True, use_container_width=True, column_config=config, disabled=["Operating days & hours"] if table == "Combined CT" else False)
         if st.form_submit_button("Save settings", type="primary", disabled=baseline != settings):
             try:
-                updated = {**baseline, **validated_settings(expand_ct_editor(edited))}
+                updated = {**baseline, **validated_settings(expand_ct_editor(edited, baseline))}
                 save_settings(updated, baseline)
                 st.session_state["settings_baseline"] = updated
                 st.session_state["settings_editor"] = revision + 1
@@ -508,6 +545,9 @@ def render_settings(settings):
             except (ValueError, sqlite3.Error) as error:
                 st.error(str(error))
 
+    with settings_tab:
+        if baseline == settings:
+            render_hours(settings, revision)
     with imports_tab:
         render_reference_imports(settings)
 
