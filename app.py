@@ -355,7 +355,7 @@ def validated_settings(edited):
     settings = {}
     for table, frame in edited.items():
         rows = [{key: str(value).strip() for key, value in row.items()}
-                for row in frame.fillna("").to_dict("records")]
+                for row in frame.astype(object).fillna("").to_dict("records")]
         settings[table] = [row for row in rows if any(row.values())]
         for row in settings[table]:
             required = ("Account", "CT ID", "CT name") if table == "Contact types" else row
@@ -413,16 +413,14 @@ def validated_settings(edited):
 
 
 # Unified editor; retain normalized storage for existing modules.
-CT_COLUMNS = SETTINGS_FIELDS["Contact types"][:3] + ["Queue / skill", "Operating days & hours"] + SETTINGS_FIELDS["Contact types"][3:]
+CT_COLUMNS = SETTINGS_FIELDS["Contact types"][:3] + ["Queue / skill"] + SETTINGS_FIELDS["Contact types"][3:]
 
 
 def combined_ct_rows(settings):
     result = []
     for ct in settings["Contact types"]:
         queues = [q["Queue / skill"] for q in settings["Queue skills"] if (q["Account"], q["CT ID"]) == (ct["Account"], ct["CT ID"])]
-        windows = [w for w in settings["Opening times"] if w["Account"] == ct["Account"] and w["Queue / skill"] in queues]
-        summary = "; ".join(dict.fromkeys(f"{w['Weekday'][:3]} {w['Opens']}–{w['Closes']}" for w in windows))
-        result.append({**ct, "Queue / skill": " | ".join(queues), "Operating days & hours": summary or "Not configured"})
+        result.append({**ct, "Queue / skill": " | ".join(queues)})
     return result
 
 
@@ -431,8 +429,8 @@ def expand_ct_editor(edited, baseline):
     records = {name: [] for name in ("Contact types", "Queue skills", "Opening times")}
     accounts = {str(v).strip().casefold(): str(v).strip() for v in edited["Accounts"]["Account"].dropna() if str(v).strip()}
     seen = set()
-    for i, raw in enumerate(frame.fillna("").to_dict("records"), 1):
-        row = {k: str(v).strip() for k, v in raw.items() if k != "Operating days & hours"}
+    for i, raw in enumerate(frame.astype(object).fillna("").to_dict("records"), 1):
+        row = {k: str(v).strip() for k, v in raw.items()}
         if not any(row.values()):
             continue
         row["Account"] = accounts.get(row["Account"].casefold(), row["Account"])
@@ -519,21 +517,18 @@ def render_settings(settings):
         edited = {}
         for table, columns in (("Accounts", SETTINGS_FIELDS["Accounts"]), ("Combined CT", CT_COLUMNS), ("Management", SETTINGS_FIELDS["Management"])):
             with sections[1 if table == "Management" else 0]:
-                st.subheader("Contact types, queues / skills and opening times" if table == "Combined CT" else table)
+                st.subheader("Contact types and queues / skills" if table == "Combined CT" else table)
                 config = {}
                 rows = baseline.get(table, [])
                 if table == "Combined CT":
                     rows = combined_ct_rows(baseline)
-                    st.caption("Enter the account and CT, then queue / skill and operating hours. Use one row per CT. Save settings, then configure operating days and hours below. Separate multiple queues with |. Accounts can be added above and saved together.")
+                    st.caption("Enter the account and CT, then queue / skill. Use one row per CT. Save settings, then configure operating days and hours below. Separate multiple queues with |. Accounts can be added above and saved together.")
                     config = {
-                        "Weekday": st.column_config.SelectboxColumn(options=DAYS),
-                        "Opens": st.column_config.SelectboxColumn(options=list(INTERVALS)),
-                        "Closes": st.column_config.SelectboxColumn(options=list(INTERVALS)[1:] + ["24:00"]),
                         "Works on public holidays": st.column_config.SelectboxColumn(options=["Yes", "No", "Unspecified"]),
                     }
-                frame = pd.DataFrame(rows, columns=columns, dtype="string")
+                frame = pd.DataFrame(rows, columns=columns, dtype=object).fillna("")
                 edited[table] = st.data_editor(frame, num_rows="dynamic", key=f"{table}_{revision}",
-                                               hide_index=True, use_container_width=True, column_config=config, disabled=["Operating days & hours"] if table == "Combined CT" else False)
+                                               hide_index=True, use_container_width=True, column_config=config)
         if st.form_submit_button("Save settings", type="primary", disabled=baseline != settings):
             try:
                 updated = {**baseline, **validated_settings(expand_ct_editor(edited, baseline))}
